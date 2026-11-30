@@ -206,11 +206,11 @@ class TestBuild:
         assert totals["by_source"]["local"]["tests"] == seeded["local_tests"]
 
     def test_a_local_run_is_kept_apart_from_ci(self, app: flask.Flask, seeded: dict) -> None:
-        """Keep a local run under its own source, never as a release."""
+        """Keep a local release run under its own source."""
         assert seeded
         doc = _build(app)
         local = [t for t in doc["test_runs"] if t["source"] == "local"]
-        assert [(t["name"], t["runs"], t["release"]) for t in local] == [("nightly", 1, False)]
+        assert [(t["name"], t["runs"], t["release"]) for t in local] == [("nightly", 1, True)]
         assert {r["source"] for r in doc["latest"]} == {"ci", "local"}
 
     def test_an_unknown_origin_is_shown_as_local(
@@ -252,23 +252,32 @@ class TestBuild:
         names = {r["name"] for r in _build(app)["latest"]}
         assert names == {"nightly", "node-1050", "nightly-upgrade"}
 
-    def test_a_release_is_listed_with_its_version(self, app: flask.Flask, seeded: dict) -> None:
-        """List a run uploaded with release true under releases tested."""
+    def test_ci_and_local_releases_are_listed_with_versions(
+        self, app: flask.Flask, seeded: dict
+    ) -> None:
+        """List both CI and local runs uploaded with release true under releases tested."""
         assert seeded
         doc = _build(app)
         assert doc["releases"] == [
+            {
+                "name": "nightly",
+                "version": "10.5.0",
+                "runs": 1,
+                "tests": 999,
+                "last": NOW.isoformat(),
+            },
             {
                 "name": "node-1050",
                 "version": "10.5.0",
                 "runs": 1,
                 "tests": 200,
-                "last": doc["releases"][0]["last"],
-            }
+                "last": _ago(1),
+            },
         ]
         flags = {(t["name"], t["source"]): t["release"] for t in doc["test_runs"]}
         assert flags == {
             ("nightly", "ci"): False,
-            ("nightly", "local"): False,
+            ("nightly", "local"): True,
             ("node-1050", "ci"): True,
             ("nightly-upgrade", "ci"): False,
         }
@@ -376,11 +385,15 @@ class TestBuild:
         self, app: flask.Flask, client: flask.testing.FlaskClient, auth_headers: dict
     ) -> None:
         """Keep a CI run and a local run apart even when they share a run id."""
-        _upload(client, auth_headers, _doc(run_id="7", origin="ci"))
-        _upload(client, auth_headers, _doc(run_id="7", origin="local"))
+        _upload(client, auth_headers, _doc(run_id="7", origin="ci", release=True))
+        _upload(client, auth_headers, _doc(run_id="7", origin="local", release=True))
+        _upload(
+            client, auth_headers, _doc(run_id="7", origin="local", step="upgrade", release=True)
+        )
         doc = _build(app)
         assert doc["all_time"]["runs"] == TWO_RUNS
         assert sorted(r["source"] for r in doc["latest"]) == ["ci", "local"]
+        assert [r["runs"] for r in doc["releases"]] == [TWO_RUNS]
 
     def test_latest_runs_come_newest_first(
         self, app: flask.Flask, client: flask.testing.FlaskClient, auth_headers: dict

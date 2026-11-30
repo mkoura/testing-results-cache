@@ -97,17 +97,16 @@ def _version(doc: dict, name: str = "cardano_node") -> tp.Optional[str]:
     return None
 
 
-def _is_release(doc: dict, source: str) -> bool:
-    """Tell whether an upload is a CI release run.
+def _is_release(doc: dict) -> bool:
+    """Tell whether an upload is a release run.
 
     Args:
         doc: The parsed upload document.
-        source: `ci` or `local`.
 
     Returns:
-        True when a CI run carries `"release": true` at the top level.
+        True when the upload carries `"release": true` at the top level.
     """
-    return source == CI and doc.get("release") is True
+    return doc.get("release") is True
 
 
 def _count(value: object) -> int:
@@ -190,7 +189,7 @@ def _all_time(conn: sqlite3.Connection) -> tp.Tuple[dict, tp.List[dict]]:
         invocations, submits = _cli(doc)
         entry["invocations"] += invocations
         entry["submits"] += submits
-        entry["release"] = entry["release"] or _is_release(doc, source)
+        entry["release"] = entry["release"] or _is_release(doc)
 
     def total(entries: tp.List[dict]) -> dict:
         """Sum the counts of the given entries.
@@ -274,19 +273,18 @@ def _releases(conn: sqlite3.Connection) -> tp.List[dict]:
         One entry per release testrun name.
     """
     cur = conn.execute(
-        f"SELECT testrun_name, run_id, timestamp, {EXECUTED_SQL}, payload FROM testrun_stats "
-        f"WHERE origin = ? AND instr(payload, '{RELEASE_FLAG}') > 0 ORDER BY timestamp",
-        (CI,),
+        f"SELECT testrun_name, project, run_id, origin, timestamp, {EXECUTED_SQL}, payload "
+        f"FROM testrun_stats WHERE instr(payload, '{RELEASE_FLAG}') > 0 ORDER BY timestamp"
     )
     releases: tp.Dict[str, dict] = {}
-    for name, run_id, stamp, executed, raw in cur.fetchall():
+    for name, project, run_id, origin, stamp, executed, raw in cur.fetchall():
         doc = _payload(raw)
-        if not _is_release(doc, CI):
+        if not _is_release(doc):
             continue
         entry = releases.setdefault(
-            name, {"name": name, "version": None, "run_ids": set(), "tests": 0, "last": None}
+            name, {"name": name, "version": None, "run_keys": set(), "tests": 0, "last": None}
         )
-        entry["run_ids"].add(run_id)
+        entry["run_keys"].add((project, run_id, origin))
         entry["tests"] += executed
         entry["last"] = _timestamp(stamp).isoformat()
         entry["version"] = _version(doc) or entry["version"]
@@ -294,7 +292,7 @@ def _releases(conn: sqlite3.Connection) -> tp.List[dict]:
         {
             "name": e["name"],
             "version": e["version"],
-            "runs": len(e["run_ids"]),
+            "runs": len(e["run_keys"]),
             "tests": e["tests"],
             "last": e["last"],
         }
