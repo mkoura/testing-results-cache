@@ -514,30 +514,6 @@ be empty:
 | `era_seconds` | Era name to sync seconds |
 | `era_start_slots` | Era name to first slot |
 
-### Legacy PNG endpoint
-
-Older analyzer pages use `GET /sync-analyzer/graphs/<ids>/<graph>.png`. Leave
-`SYNC_GRAPHS_COMMAND` configured during rollout if those pages still need to
-work. The endpoint accepts up to four sorted run IDs from one network and uses
-`sync_static_graphs.py` from `cardano-sync-tests` to draw the PNGs on the first
-request for a comparison. If you need this endpoint, configure a checkout with
-its plotting dependencies installed in `$INSTANCE_PATH/config.py`:
-
-```python
-SYNC_GRAPHS_COMMAND = [
-    "/home/tcache/cardano-sync-tests/.venv/bin/python",
-    "/home/tcache/cardano-sync-tests/sync_tests/scripts/sync_static_graphs.py",
-]
-```
-
-Until it is set, the PNG route answers 503 for a pick not yet drawn.
-`SYNC_GRAPHS_FOLDER` (default
-`$INSTANCE_PATH/sync_graphs`) holds the rendered picks and is safe to empty
-at any time. `SYNC_GRAPHS_TIMEOUT` (default 300 seconds) bounds one run of
-the script. The render happens inside the request, so give gunicorn a worker
-timeout above it, for example `--timeout 330` in `start_service.sh`; with
-its default of 30 seconds a four-run pick is killed half way.
-
 ### Rebuild the run index
 
 Rebuild the run list by hand, for example after renaming zips from before

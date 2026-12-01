@@ -511,14 +511,6 @@ class TestRunKey:
         assert resp.status_code == http.HTTPStatus.BAD_REQUEST
         assert resp.get_json()["message"] == "Invalid 'started': the time is out of range"
 
-    def test_rejects_a_version_that_looks_like_an_option(
-        self, client: flask.testing.FlaskClient, auth_headers: dict
-    ) -> None:
-        """The version is a legend label on the graph script's command line."""
-        resp = _upload(client, auth_headers, "-x")
-        assert resp.status_code == http.HTTPStatus.BAD_REQUEST
-        assert resp.get_json()["message"] == "Invalid version: it cannot start with '-'"
-
     def test_rejects_a_missing_environment(
         self, client: flask.testing.FlaskClient, auth_headers: dict
     ) -> None:

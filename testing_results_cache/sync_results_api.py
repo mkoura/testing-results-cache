@@ -32,13 +32,13 @@ from testing_results_cache import flask_db
 from testing_results_cache import sync_analyzer
 from testing_results_cache import sync_results_cache
 
-# A real sync-results bundle (JSON metrics plus a handful of PNGs) is a few
+# A real sync-results bundle (JSON metrics and run markers) is a few
 # MB uncompressed at most. This is a generous ceiling on top of that, not a
 # tight one - it exists only to bound the cost of `_valid_zip` decompressing
 # a crafted archive that stays under MAX_CONTENT_LENGTH on disk but expands
 # to gigabytes (a "zip bomb").
 MAX_UNCOMPRESSED_BYTES = 200 * 1000 * 1000
-# A real bundle has a handful of members (the JSON plus a few PNGs). This
+# A real bundle has only a handful of members. This
 # bounds a different zip-bomb shape than the byte cap above: many small or
 # empty members, each cheap on its own but costly in aggregate for testzip()
 # to iterate (180,000 empty members measured at ~1.5s of CPU).
@@ -116,14 +116,6 @@ def _environment() -> str:
     if not common.valid_path_segment(environment):
         common.abort_json(400, "Missing or invalid 'environment'")
     return environment
-
-
-def _check_version(version: str) -> None:
-    """Refuse a version the service cannot store or draw."""
-    common.reject_invalid_segments(version)
-    if version.startswith("-"):
-        # The version becomes a legend label on the graph script's command line.
-        common.abort_json(400, "Invalid version: it cannot start with '-'")
 
 
 def _rollback(conn: sqlite3.Connection, version: str) -> None:
@@ -239,7 +231,7 @@ def upload_sync_results(version: str) -> dict:
 
     The run is `version` plus the `environment` and `started` form fields.
     """
-    _check_version(version)
+    common.reject_invalid_segments(version)
 
     if "syncresults" not in flask.request.files:
         common.abort_json(400, "No file part")

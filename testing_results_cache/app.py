@@ -46,12 +46,6 @@ def create_app() -> flask.Flask:
         UPLOAD_FOLDER=str(instance_path / "uploads"),
         HISTORY_FOLDER=str(instance_path / "history"),
         SYNC_RESULTS_FOLDER=str(instance_path / "sync_results"),
-        # How to run sync_static_graphs.py from cardano-sync-tests, as a list,
-        # e.g. the python of its virtual environment and the script path.
-        # Only the legacy PNG endpoint needs this setting.
-        SYNC_GRAPHS_COMMAND=None,
-        SYNC_GRAPHS_FOLDER=str(instance_path / "sync_graphs"),
-        SYNC_GRAPHS_TIMEOUT=300,
         # The public dashboard is off until this is set in the instance config.
         DASHBOARD_FOLDER=None,
         # Issues found by our testing: the GitHub logins whose upstream issues count.

@@ -5,13 +5,6 @@ The analyzer page lives in the cardano-node-tests docs site. It reads
 and their numbers, draws graphs from `/sync-analyzer/runs/<id>/series.json`,
 and links to `/sync-analyzer/runs/<id>/zip`. The routes are public, and the
 web server must forward `/sync-analyzer/*` to the service.
-
-The legacy PNG graphs are drawn by `sync_static_graphs.py` from cardano-sync-tests, the
-same script that draws the published reports. `SYNC_GRAPHS_COMMAND` names
-how to run it. One pick of up to four runs is rendered on first request and
-kept under `SYNC_GRAPHS_FOLDER`, so each pick costs the script once. The
-folder is named by the pick and the time of its newest upload, so a new
-upload of a run leads to a new folder and the old one ages out.
 """
 
 import fcntl
@@ -22,12 +15,8 @@ import math
 import os
 import pathlib as pl
 import re
-import shutil
 import sqlite3
 import statistics
-import subprocess
-import tempfile
-import time
 import typing as tp
 import zipfile
 from datetime import UTC
@@ -49,24 +38,6 @@ INDEX_FILE = "sync_analyzer.json"
 LOCK_FILE = ".sync_analyzer.lock"
 RESULTS_MEMBER = "node_sync_results.json"
 MAX_PICK = 4
-# One render at a time: the script reads every results file of the pick,
-# and a visitor can name any pick, so this bounds the work a burst of
-# requests can start. Rendered picks are kept up to this many.
-RENDER_LOCK = ".render.lock"
-MAX_CACHED_PICKS = 200
-STAMP_FORMAT = "%Y%m%dT%H%M%S%f"
-# The file names the script writes, without the extension.
-GRAPHS = frozenset(
-    {
-        "nodesync_progress",
-        "nodesync_time_per_era",
-        "nodesync_duration_per_epoch",
-        "nodesync_ram_consumption",
-        "nodesync_rss_consumption",
-        "nodesync_cpu_consumption",
-        "nodesync_cpu_consumption_smoothed",
-    }
-)
 # An epoch is slow when it took this long and this many times its neighbours.
 SLOW_EPOCH_SECONDS = 600
 SLOW_EPOCH_RATIO = 2
@@ -76,10 +47,6 @@ END_SAMPLES = 200
 CPU_PERCENTILE = 0.95
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 SHORT_COMMIT = 8
-# Nine digits per id: the pick comes from the address bar, and int() on a
-# number of thousands of digits raises.
-PICK_RE = re.compile(r"^[0-9]{1,9}(-[0-9]{1,9})*$")
-FOLDER_RE = re.compile(r"^[0-9]+(-[0-9]+)*@[0-9]{8}T[0-9]{12}$")
 
 analyzer = flask.Blueprint("sync_analyzer", __name__)
 
@@ -91,13 +58,8 @@ def results_file(run_id: int) -> pl.Path:
 
 
 def label(version: str) -> str:
-    """Return the version as the graphs name it.
-
-    A commit hash is shortened. A leading dash is dropped, as the label goes
-    on the graph script's command line.
-    """
-    name = version[:SHORT_COMMIT] if COMMIT_RE.match(version) else version
-    return name.lstrip("-") or version
+    """Return the display label, shortening full commit hashes."""
+    return version[:SHORT_COMMIT] if COMMIT_RE.match(version) else version
 
 
 def _cli_version(raw: tp.Optional[str]) -> tp.Optional[str]:
@@ -268,23 +230,6 @@ def rebuild_index_for_app(conn: sqlite3.Connection) -> bool:
     return True
 
 
-def _graphs_folder() -> pl.Path:
-    return pl.Path(flask.current_app.config["SYNC_GRAPHS_FOLDER"])
-
-
-def _prune(base: pl.Path) -> None:
-    """Drop the oldest rendered picks beyond the cap, and the leavings of killed renders."""
-    folders = [f for f in base.iterdir() if f.is_dir() and FOLDER_RE.match(f.name)]
-    folders.sort(key=lambda f: f.stat().st_mtime)
-    for folder in folders[: max(0, len(folders) - MAX_CACHED_PICKS)]:
-        shutil.rmtree(folder, ignore_errors=True)
-    # A worker killed mid-render leaves its temporary folder behind.
-    stale = time.time() - 2 * flask.current_app.config["SYNC_GRAPHS_TIMEOUT"]
-    for folder in base.iterdir():
-        if folder.is_dir() and folder.name.startswith(".") and folder.stat().st_mtime < stale:
-            shutil.rmtree(folder, ignore_errors=True)
-
-
 def facts_for_upload(zip_path: pl.Path) -> tp.Optional[dict]:
     """Return the facts of a zip about to be stored, or None when they cannot be read.
 
@@ -328,177 +273,12 @@ def after_upload(conn: sqlite3.Connection) -> None:
         flask.current_app.logger.exception("Failed to rebuild the sync analyzer index")
 
 
-def _pick(raw: str) -> tp.List[int]:
-    """Return the run ids of a pick, or abort when the pick is not canonical.
-
-    A pick is up to four ids in ascending order joined by `-`, so one set of
-    runs has one name and one rendered folder.
-    """
-    if not PICK_RE.match(raw):
-        common.abort_json(400, "Invalid pick: expected run ids joined by '-'")
-    ids = [int(part) for part in raw.split("-")]
-    if len(ids) > MAX_PICK:
-        common.abort_json(400, f"Invalid pick: at most {MAX_PICK} runs")
-    if ids != sorted(set(ids)):
-        common.abort_json(400, "Invalid pick: run ids must be unique and ascending")
-    return ids
-
-
-def _entries(conn: sqlite3.Connection, ids: tp.List[int]) -> tp.List[common.SyncResultsEntry]:
-    entries = []
-    for run_id in ids:
-        try:
-            entry = sync_results_cache.get_sync_results(conn, run_id)
-        except sqlite3.Error:
-            flask.current_app.logger.exception(f"Failed to read sync run {run_id}")
-            common.abort_json(500, "Failed to read sync results")
-        if entry is None:
-            common.abort_json(404, f"No sync results found for run {run_id}")
-        entries.append(entry)
-    if len({e.environment for e in entries}) > 1:
-        # The era boundaries on the progress graph are those of one chain.
-        common.abort_json(400, "Invalid pick: the runs must be on one network")
-    # Drawn oldest run first, which puts the releases in order in every legend.
-    return sorted(entries, key=lambda e: (e.started, e.id))
-
-
-def _labels(entries: tp.List[common.SyncResultsEntry]) -> tp.List[str]:
-    """Return one legend label per run.
-
-    The script refuses two runs with one label, so a repeated version gets
-    its start date, and a repeated date the run id as well.
-    """
-    names = [label(e.version) for e in entries]
-    dates = [e.started.date().isoformat() for e in entries]
-    labels = []
-    for name, date, entry in zip(names, dates, entries, strict=True):
-        parts = []
-        if names.count(name) > 1:
-            parts.append(date)
-            if [n for n, d in zip(names, dates, strict=True) if (n, d) == (name, date)].count(
-                name
-            ) > 1:
-                parts.append(f"run {entry.id}")
-        labels.append(f"{name} ({', '.join(parts)})" if parts else name)
-    return labels
-
-
-def _extract_results(entry: common.SyncResultsEntry, target: pl.Path) -> None:
+def _read_entry(run_id: int) -> common.SyncResultsEntry | None:
     try:
-        zf = zipfile.ZipFile(results_file(entry.id))
-    except (OSError, zipfile.BadZipFile):
-        # DB row without a readable zip: see the note in send_zip.
-        flask.current_app.logger.exception(f"The zip of sync run {entry.id} cannot be read")
-        common.abort_json(404, f"No sync results found for run {entry.id}")
-    with zf:
-        if RESULTS_MEMBER not in zf.namelist():
-            common.abort_json(404, f"Run {entry.id} has no {RESULTS_MEMBER} to draw")
-        target.write_bytes(zf.read(RESULTS_MEMBER))
-
-
-def _run_script(entries: tp.List[common.SyncResultsEntry], workdir: pl.Path) -> pl.Path:
-    """Draw the graphs of the runs into a new folder under `workdir`."""
-    config = flask.current_app.config
-    inputs = []
-    for entry in entries:
-        target = workdir / f"{entry.id}.json"
-        _extract_results(entry, target)
-        inputs.append(str(target))
-    labels = _labels(entries)
-    out = workdir / "out"
-    command = [
-        *config["SYNC_GRAPHS_COMMAND"],
-        "--mode",
-        "node",
-        "-i",
-        *inputs,
-        "--labels",
-        *labels,
-        "-o",
-        str(out),
-    ]
-    try:
-        subprocess.run(
-            command,
-            check=True,
-            capture_output=True,
-            timeout=config["SYNC_GRAPHS_TIMEOUT"],
-        )
-    except subprocess.CalledProcessError as exc:
-        flask.current_app.logger.exception(
-            f"Graph script failed with code {exc.returncode}: {exc.stderr.decode(errors='replace')}"
-        )
-        common.abort_json(500, "Failed to draw the graphs")
-    except (subprocess.TimeoutExpired, OSError):
-        flask.current_app.logger.exception("Graph script did not run")
-        common.abort_json(500, "Failed to draw the graphs")
-    if not out.is_dir() or not any(out.glob("*.png")):
-        # The script logs a refused input and exits 0 with no graph written.
-        flask.current_app.logger.error(f"Graph script wrote nothing for {labels}")
-        common.abort_json(500, "Failed to draw the graphs")
-    return out
-
-
-def render(conn: sqlite3.Connection, ids: tp.List[int]) -> pl.Path:
-    """Return the folder holding the graphs of a pick, drawing them if needed.
-
-    Args:
-        conn: An open database connection.
-        ids: The run ids of the pick, ascending.
-
-    Returns:
-        The folder with one PNG per graph.
-    """
-    entries = _entries(conn, ids)
-    base = _graphs_folder()
-    newest = max(e.timestamp for e in entries).strftime(STAMP_FORMAT)
-    name = "-".join(str(run_id) for run_id in ids)
-    folder = base / f"{name}@{newest}"
-    if folder.is_dir():
-        # The prune keeps the most recently used picks.
-        folder.touch()
-        return folder
-    if not flask.current_app.config.get("SYNC_GRAPHS_COMMAND"):
-        common.abort_json(503, "Graphs are not configured on this server")
-
-    base.mkdir(parents=True, exist_ok=True)
-    # One render at a time: a request while one is in progress is told to
-    # come back, and the page asks for one graph of a pick at a time, so the
-    # other graphs of that pick find the folder.
-    with (base / RENDER_LOCK).open("a") as render_lock:
-        try:
-            fcntl.flock(render_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            common.abort_json(
-                503,
-                "Graphs are being drawn for another pick, try again shortly",
-                headers={"Retry-After": "5"},
-            )
-        if folder.is_dir():
-            return folder
-        with tempfile.TemporaryDirectory(dir=base, prefix=f".{name}-") as tmp:
-            out = _run_script(entries, pl.Path(tmp))
-            out.replace(folder)
-        _prune(base)
-    return folder
-
-
-@analyzer.route("/sync-analyzer/graphs/<pick>/<name>.png", methods=["GET"])
-def get_graph(pick: str, name: str) -> flask.Response:
-    """Send one graph of a pick of runs, drawing the pick on its first request."""
-    ids = _pick(pick)
-    if name not in GRAPHS:
-        common.abort_json(404, "No such graph")
-    folder = render(flask_db.get_db(), ids)
-    path = folder / f"{name}.png"
-    if not path.is_file():
-        common.abort_json(404, "The graph script did not draw this graph")
-    response = flask.send_file(path, mimetype="image/png")
-    # The page adds the upload time to the URL, so a browser never shows a
-    # copy drawn before a new upload.
-    response.cache_control.public = True
-    response.cache_control.max_age = 3600
-    return response
+        return sync_results_cache.get_sync_results(flask_db.get_db(), run_id)
+    except sqlite3.Error:
+        flask.current_app.logger.exception(f"Failed to read sync results ({run_id})")
+        common.abort_json(500, "Failed to read sync results")
 
 
 def _zip_identity(stat: os.stat_result) -> tuple[int, int, int, int]:
@@ -543,8 +323,9 @@ def _series_response_data(
 @analyzer.route("/sync-analyzer/runs/<int:run_id>/series.json", methods=["GET"])
 def get_run_series(run_id: int) -> flask.Response:
     """Send chart series from the run's current upload, with conditional caching."""
-    conn = flask_db.get_db()
-    entry = _entries(conn, [run_id])[0]
+    entry = _read_entry(run_id)
+    if entry is None:
+        common.abort_json(404, f"No sync results found for run {run_id}")
     path = results_file(run_id)
     previous = path.with_suffix(".zip.prev")
     uploaded = entry.timestamp.isoformat()
@@ -554,11 +335,10 @@ def get_run_series(run_id: int) -> flask.Response:
         identity = _zip_identity(path.stat())
         body, etag = _series_response_data(path, run_id, uploaded, identity)
         # Uploads swap the zip before committing its revision to SQLite.
-        if (
-            previous.exists()
-            or _zip_identity(path.stat()) != identity
-            or _entries(conn, [run_id])[0].timestamp != entry.timestamp
-        ):
+        if previous.exists() or _zip_identity(path.stat()) != identity:
+            _series_busy()
+        current = _read_entry(run_id)
+        if current is None or current.timestamp != entry.timestamp:
             _series_busy()
     except FileNotFoundError:
         if previous.exists():
@@ -580,12 +360,7 @@ def get_run_series(run_id: int) -> flask.Response:
 
 def send_zip(run_id: int) -> flask.Response:
     """Send the stored zip of a run, or abort with 404 when there is none."""
-    conn = flask_db.get_db()
-    try:
-        entry = sync_results_cache.get_sync_results(conn=conn, run_id=run_id)
-    except sqlite3.Error:
-        flask.current_app.logger.exception(f"Failed to read sync results ({run_id})")
-        common.abort_json(500, "Failed to read sync results")
+    entry = _read_entry(run_id)
     if entry is None:
         common.abort_json(404, "No sync results found for this run")
 
