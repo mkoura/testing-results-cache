@@ -536,3 +536,17 @@ class TestSeries:
         series = client.get(f"/sync-analyzer/runs/{run_id}/series.json").get_json()
         assert series["era_start_slots"] == {}
         assert series["era_seconds"]["conway"] == results["conway_sync_duration_secs"]
+
+    def test_preview_uses_absolute_slots_for_resumed_era_guides(
+        self, client: flask.testing.FlaskClient, auth_headers: dict
+    ) -> None:
+        results = {
+            "babbage_start_epoch": 14,
+            "babbage_slots_in_era": 54_604_800,
+            "conway_start_epoch": 646,
+            "conway_slots_in_era": 73_699_200,
+            "conway_sync_duration_secs": 20000,
+        }
+        run_id = _upload(client, auth_headers, "11.2.3", _zip(results), environment="preview")
+        series = client.get(f"/sync-analyzer/runs/{run_id}/series.json").get_json()
+        assert series["era_start_slots"] == {"conway": 55_814_400}

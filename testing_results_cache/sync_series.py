@@ -12,6 +12,8 @@ CPU_BAND_SLOTS = 1_000_000
 CPU_BAND_MIN_SAMPLES = 20
 BYTES_PER_GIB = 1024**3
 MAX_SAFE_INTEGER = 2**53 - 1
+# Preview starts Shelley at epoch zero; its epochs are one day of one-second slots.
+PREVIEW_EPOCH_SLOTS = 86_400
 
 
 def _number(value: object) -> float | None:
@@ -41,7 +43,7 @@ def _timestamp(value: object) -> datetime | None:
         return None
 
 
-def _era_starts(doc: dict) -> dict[str, int]:
+def _era_starts(doc: dict, environment: str) -> dict[str, int]:
     described = []
     for era in ERAS:
         epoch = _whole(doc.get(f"{era}_start_epoch"))
@@ -49,7 +51,10 @@ def _era_starts(doc: dict) -> dict[str, int]:
         if epoch is not None and slots is not None:
             described.append((era, epoch, slots))
 
-    # A resumed post-Byron run does not tell us how many slots earlier epochs had.
+    if environment == "preview":
+        return {era: epoch * PREVIEW_EPOCH_SLOTS for era, epoch, _ in described[1:]}
+
+    # Other resumed post-Byron runs do not give us the length of earlier epochs.
     if described and described[0][0] != "byron" and described[0][1] != 0:
         return {}
 
@@ -105,7 +110,7 @@ def _log_series(doc: dict) -> dict:
     }
 
 
-def from_results(doc: dict) -> dict:
+def from_results(doc: dict, environment: str) -> dict:
     """Return chart series, omitting measurements the run did not record."""
     epochs = doc.get("sync_duration_per_epoch")
     epoch_seconds = []
@@ -123,5 +128,5 @@ def from_results(doc: dict) -> dict:
             for era in ERAS
             if (seconds := _number(doc.get(f"{era}_sync_duration_secs"))) is not None
         },
-        "era_start_slots": _era_starts(doc),
+        "era_start_slots": _era_starts(doc, environment),
     }

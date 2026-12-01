@@ -295,7 +295,7 @@ def _series_busy() -> tp.NoReturn:
 
 @functools.lru_cache(maxsize=MAX_CACHED_SERIES)
 def _series_response_data(
-    path: pl.Path, run_id: int, uploaded: str, identity: tuple[int, int, int, int]
+    path: pl.Path, run_id: int, uploaded: str, environment: str, identity: tuple[int, int, int, int]
 ) -> tuple[bytes, str]:
     """Read and encode one upload once per worker while it stays in the cache."""
     with path.open("rb") as stream, zipfile.ZipFile(stream) as archive:
@@ -310,7 +310,7 @@ def _series_response_data(
         doc = json.loads(archive.read(member))
     if not isinstance(doc, dict):
         common.abort_json(422, f"Run {run_id} has invalid chart data")
-    series = sync_series.from_results(doc)
+    series = sync_series.from_results(doc, environment)
     if not any(
         series[key]
         for key in ("progress", "heap_by_slot", "cpu_by_slot", "epoch_seconds", "era_seconds")
@@ -331,10 +331,11 @@ def get_run_series(run_id: int) -> flask.Response:
     if entry is None:
         common.abort_json(404, f"No sync results found for run {run_id}")
     path = results_file(run_id, entry.zip_revision)
-    uploaded = entry.timestamp.isoformat()
     try:
         identity = _zip_identity(path.stat())
-        body, etag = _series_response_data(path, run_id, uploaded, identity)
+        body, etag = _series_response_data(
+            path, run_id, entry.timestamp.isoformat(), entry.environment, identity
+        )
     except FileNotFoundError:
         current = _read_entry(run_id)
         if current is not None and current.zip_revision != entry.zip_revision:
