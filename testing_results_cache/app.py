@@ -47,8 +47,8 @@ def create_app() -> flask.Flask:
         HISTORY_FOLDER=str(instance_path / "history"),
         SYNC_RESULTS_FOLDER=str(instance_path / "sync_results"),
         # How to run sync_static_graphs.py from cardano-sync-tests, as a list,
-        # e.g. the python of its virtual environment and the script path. The
-        # analyzer's graphs are off until this is set in the instance config.
+        # e.g. the python of its virtual environment and the script path.
+        # Only the legacy PNG endpoint needs this setting.
         SYNC_GRAPHS_COMMAND=None,
         SYNC_GRAPHS_FOLDER=str(instance_path / "sync_graphs"),
         SYNC_GRAPHS_TIMEOUT=300,

@@ -1,12 +1,12 @@
-"""The public sync analyzer: run facts, comparison graphs and zip downloads.
+"""The public sync analyzer: run facts, chart series and zip downloads.
 
 The analyzer page lives in the cardano-node-tests docs site. It reads
 `sync_analyzer.json` from the dashboard folder for the list of stored runs
-and their numbers, shows graphs from `/sync-analyzer/graphs/...`, and links
-to `/sync-analyzer/runs/<id>/zip`. All three are public: the routes take no
-login, and the web server must forward `/sync-analyzer/*` to the service.
+and their numbers, draws graphs from `/sync-analyzer/runs/<id>/series.json`,
+and links to `/sync-analyzer/runs/<id>/zip`. The routes are public, and the
+web server must forward `/sync-analyzer/*` to the service.
 
-The graphs are drawn by `sync_static_graphs.py` from cardano-sync-tests, the
+The legacy PNG graphs are drawn by `sync_static_graphs.py` from cardano-sync-tests, the
 same script that draws the published reports. `SYNC_GRAPHS_COMMAND` names
 how to run it. One pick of up to four runs is rendered on first request and
 kept under `SYNC_GRAPHS_FOLDER`, so each pick costs the script once. The
@@ -15,8 +15,11 @@ upload of a run leads to a new folder and the old one ages out.
 """
 
 import fcntl
+import functools
+import hashlib
 import json
 import math
+import os
 import pathlib as pl
 import re
 import shutil
@@ -36,8 +39,12 @@ import flask
 from testing_results_cache import common
 from testing_results_cache import flask_db
 from testing_results_cache import sync_results_cache
+from testing_results_cache import sync_series
 
 SCHEMA = 1
+SERIES_SCHEMA = 1
+MAX_SERIES_MEMBER_BYTES = 32 * 1024**2
+MAX_CACHED_SERIES = 8
 INDEX_FILE = "sync_analyzer.json"
 LOCK_FILE = ".sync_analyzer.lock"
 RESULTS_MEMBER = "node_sync_results.json"
@@ -60,7 +67,6 @@ GRAPHS = frozenset(
         "nodesync_cpu_consumption_smoothed",
     }
 )
-ERAS = ("byron", "shelley", "allegra", "mary", "alonzo", "babbage", "conway")
 # An epoch is slow when it took this long and this many times its neighbours.
 SLOW_EPOCH_SECONDS = 600
 SLOW_EPOCH_RATIO = 2
@@ -145,7 +151,7 @@ def facts_from_results(doc: dict) -> dict:
             "seconds": doc.get(f"{era}_sync_duration_secs"),
             "slots_per_second": doc.get(f"{era}_sync_speed_sps"),
         }
-        for era in ERAS
+        for era in sync_series.ERAS
         if doc.get(f"{era}_sync_duration_secs") is not None
     }
     return {
@@ -492,6 +498,83 @@ def get_graph(pick: str, name: str) -> flask.Response:
     # copy drawn before a new upload.
     response.cache_control.public = True
     response.cache_control.max_age = 3600
+    return response
+
+
+def _zip_identity(stat: os.stat_result) -> tuple[int, int, int, int]:
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def _series_busy() -> tp.NoReturn:
+    common.abort_json(503, "This run is being replaced; try again shortly", {"Retry-After": "1"})
+
+
+@functools.lru_cache(maxsize=MAX_CACHED_SERIES)
+def _series_response_data(
+    path: pl.Path, run_id: int, uploaded: str, identity: tuple[int, int, int, int]
+) -> tuple[bytes, str]:
+    """Read and encode one upload once per worker while it stays in the cache."""
+    with path.open("rb") as stream, zipfile.ZipFile(stream) as archive:
+        if _zip_identity(os.fstat(stream.fileno())) != identity:
+            _series_busy()
+        try:
+            member = archive.getinfo(RESULTS_MEMBER)
+        except KeyError:
+            common.abort_json(404, f"Run {run_id} has no {RESULTS_MEMBER}")
+        if member.file_size > MAX_SERIES_MEMBER_BYTES:
+            common.abort_json(422, f"Run {run_id} has too much data to chart")
+        doc = json.loads(archive.read(member))
+    if not isinstance(doc, dict):
+        common.abort_json(422, f"Run {run_id} has invalid chart data")
+    series = sync_series.from_results(doc)
+    if not any(
+        series[key]
+        for key in ("progress", "heap_by_slot", "cpu_by_slot", "epoch_seconds", "era_seconds")
+    ):
+        common.abort_json(422, f"Run {run_id} has no usable chart data")
+    body = json.dumps(
+        {"schema": SERIES_SCHEMA, "run_id": run_id, "uploaded": uploaded, **series},
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode()
+    return body, hashlib.sha256(body).hexdigest()
+
+
+@analyzer.route("/sync-analyzer/runs/<int:run_id>/series.json", methods=["GET"])
+def get_run_series(run_id: int) -> flask.Response:
+    """Send chart series from the run's current upload, with conditional caching."""
+    conn = flask_db.get_db()
+    entry = _entries(conn, [run_id])[0]
+    path = results_file(run_id)
+    previous = path.with_suffix(".zip.prev")
+    uploaded = entry.timestamp.isoformat()
+    try:
+        if previous.exists():
+            _series_busy()
+        identity = _zip_identity(path.stat())
+        body, etag = _series_response_data(path, run_id, uploaded, identity)
+        # Uploads swap the zip before committing its revision to SQLite.
+        if (
+            previous.exists()
+            or _zip_identity(path.stat()) != identity
+            or _entries(conn, [run_id])[0].timestamp != entry.timestamp
+        ):
+            _series_busy()
+    except FileNotFoundError:
+        if previous.exists():
+            _series_busy()
+        common.abort_json(404, f"No sync results found for run {run_id}")
+    except (ValueError, RecursionError, zipfile.BadZipFile):
+        common.abort_json(422, f"Run {run_id} has invalid chart data")
+    except OSError:
+        flask.current_app.logger.exception(f"Failed to read chart data for sync run {run_id}")
+        common.abort_json(500, "Failed to read chart data")
+
+    response = flask.Response(body, mimetype="application/json")
+    response.set_etag(etag)
+    response.cache_control.public = True
+    response.cache_control.no_cache = True
+    response.make_conditional(flask.request)
     return response
 
 

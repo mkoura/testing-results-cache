@@ -7,6 +7,8 @@ import json
 import pathlib as pl
 import sys
 import zipfile
+from datetime import datetime
+from datetime import timedelta
 
 import click
 import flask
@@ -542,3 +544,128 @@ class TestGraphs:
         resp = client.get(f"/sync-analyzer/graphs/{run_id}/nodesync_progress.png")
         assert resp.status_code == http.HTTPStatus.NOT_FOUND
         assert resp.get_json()["message"] == f"Run {run_id} has no node_sync_results.json to draw"
+
+
+class TestSeries:
+    def test_existing_results_are_charted_without_a_graph_command(
+        self, client: flask.testing.FlaskClient, auth_headers: dict
+    ) -> None:
+        started = datetime.fromisoformat(STARTED)
+        log_values = {
+            (started + timedelta(seconds=i + 10)).isoformat(): {
+                "tip": 1_000_000 + i,
+                "cpu": 0.0 if i == 0 else 100.0,
+                "heap_ram": 0 if i == 0 else 2 * 1024**3,
+            }
+            for i in range(20)
+        }
+        # A partial band is not charted, even when it has a large CPU reading.
+        log_values[(started + timedelta(seconds=30)).isoformat()] = {"tip": 2_000_000, "cpu": 600}
+        results = {
+            **RESULTS,
+            "log_values": log_values,
+            "byron_start_epoch": 2,
+            "byron_slots_in_era": 64800,
+            "shelley_start_epoch": 5,
+            "shelley_slots_in_era": 864000,
+            "allegra_start_epoch": 7,
+            "allegra_slots_in_era": 432000,
+            "byron_sync_duration_secs": 0,
+        }
+        run_id = _upload(client, auth_headers, "11.2.0", content=_zip(results))
+
+        response = client.get(f"/sync-analyzer/runs/{run_id}/series.json")
+
+        assert response.status_code == http.HTTPStatus.OK
+        assert response.mimetype == "application/json"
+        data = response.get_json()
+        assert data["schema"] == 1
+        assert data["run_id"] == run_id
+        assert data["progress"][0] == [10, 1_000_000]
+        assert data["progress"][-1] == [30, 2_000_000]
+        assert data["heap_by_slot"] == [[1_000_000 + i, 2] for i in range(1, 20)]
+        assert data["cpu_by_slot"] == [[1_000_000, 95]]
+        assert data["epoch_seconds"][3] == [SLOW_EPOCH, 3066]
+        assert data["era_seconds"] == {"byron": 0, "babbage": 61644, "conway": 20000}
+        assert data["era_start_slots"] == {"shelley": 108000, "allegra": 972000}
+        assert "log_values" not in data
+
+    def test_etag_revalidates_but_replacing_the_upload_returns_new_series(
+        self,
+        app: flask.Flask,
+        client: flask.testing.FlaskClient,
+        auth_headers: dict,
+        tmp_path: pl.Path,
+    ) -> None:
+        app.config["DASHBOARD_FOLDER"] = str(tmp_path)
+        run_id = _upload(client, auth_headers, "11.2.0")
+        url = f"/sync-analyzer/runs/{run_id}/series.json"
+        first = client.get(url)
+        conditional = {"If-None-Match": first.headers["ETag"]}
+        assert first.cache_control.no_cache
+        assert client.get(url, headers=conditional).status_code == http.HTTPStatus.NOT_MODIFIED
+        index = json.loads((tmp_path / sync_analyzer.INDEX_FILE).read_text())
+        assert first.get_json()["uploaded"] == index["runs"][0]["uploaded"]
+
+        replaced = _upload(
+            client,
+            auth_headers,
+            "11.2.0",
+            content=_zip({**RESULTS, "start_sync_time1": "not a timestamp"}),
+        )
+        assert replaced == run_id
+        updated = client.get(url, headers=conditional)
+        assert updated.status_code == http.HTTPStatus.OK
+        assert updated.headers["ETag"] != first.headers["ETag"]
+        assert updated.get_json()["progress"][0] == [0, 60]
+        assert updated.get_json()["uploaded"] != first.get_json()["uploaded"]
+
+    def test_missing_run_returns_404(self, client: flask.testing.FlaskClient) -> None:
+        response = client.get("/sync-analyzer/runs/42/series.json")
+        assert response.status_code == http.HTTPStatus.NOT_FOUND
+
+    @pytest.mark.parametrize(
+        ("results", "member", "status"),
+        [
+            (RESULTS, "db_sync_results.json", http.HTTPStatus.NOT_FOUND),
+            (b"not JSON", "node_sync_results.json", http.HTTPStatus.UNPROCESSABLE_ENTITY),
+            ([], "node_sync_results.json", http.HTTPStatus.UNPROCESSABLE_ENTITY),
+            (
+                {"log_values": {"bad": {"tip": float("inf")}}},
+                "node_sync_results.json",
+                http.HTTPStatus.UNPROCESSABLE_ENTITY,
+            ),
+        ],
+    )
+    def test_unavailable_series_returns_a_json_error(
+        self,
+        client: flask.testing.FlaskClient,
+        auth_headers: dict,
+        results: object,
+        member: str,
+        status: http.HTTPStatus,
+    ) -> None:
+        run_id = _upload(client, auth_headers, "11.2.0", content=_zip(results, member))
+
+        response = client.get(f"/sync-analyzer/runs/{run_id}/series.json")
+
+        assert response.status_code == status
+        assert response.get_json()["message"]
+
+    def test_an_upload_in_progress_does_not_serve_a_mismatched_revision(
+        self, app: flask.Flask, client: flask.testing.FlaskClient, auth_headers: dict
+    ) -> None:
+        run_id = _upload(client, auth_headers, "11.2.0")
+        url = f"/sync-analyzer/runs/{run_id}/series.json"
+        first = client.get(url)
+        path = pl.Path(app.config["SYNC_RESULTS_FOLDER"]) / f"{run_id}.zip"
+        previous = path.with_suffix(".zip.prev")
+        path.replace(previous)
+        path.write_bytes(_zip({**RESULTS, "babbage_sync_duration_secs": 123}))
+
+        response = client.get(url, headers={"If-None-Match": first.headers["ETag"]})
+
+        assert response.status_code == http.HTTPStatus.SERVICE_UNAVAILABLE
+        assert response.headers["Retry-After"] == "1"
+        previous.replace(path)
+        assert client.get(url).get_json() == first.get_json()

@@ -186,7 +186,7 @@ append endpoints such as `/results/...` or `/stats` to this base URL.
 
 Set the GitHub Pages dashboard's `dashboard-data` meta tag to the public
 `dashboard.json` URL, for example `https://dashboard.example.org/dashboard.json`.
-See [Sync analyzer](#sync-analyzer) to add public graphs and downloads through
+See [Sync analyzer](#sync-analyzer) to add public chart data and downloads through
 the same service.
 
 ## Run the service for local development
@@ -466,53 +466,31 @@ A public page lets a visitor pick one to four stored sync runs, see their
 graphs on one set of axes with a table of numbers, and download each run's
 zip. Like the dashboard, the page lives in the `cardano-node-tests` repository
 (`src_docs/source/extra/sync-analyzer/`) and this service publishes only its
-data. Three things are public:
+data. The browser draws the interactive charts with Plotly.js. It uses these
+public inputs:
 
 - `sync_analyzer.json` in `DASHBOARD_FOLDER`: every stored run with the
   numbers read from its `node_sync_results.json`. Rewritten after each
   sync-results upload, like `dashboard.json`.
-- `GET /sync-analyzer/graphs/<ids>/<graph>.png`: a graph of the runs named by
-  `<ids>`, their row ids in ascending order joined by `-`, at most four, all
-  on one network. `<graph>` is one of the seven node graph names
-  `sync_static_graphs.py` writes, such as `nodesync_progress`. The first
-  request for a pick runs the script and keeps its output under
-  `SYNC_GRAPHS_FOLDER`; the service draws one pick at a time and answers 503
-  with `Retry-After` while another pick is being drawn. A rendered pick is
-  named by its runs and the time of their newest upload, so a new upload
-  leads to a fresh render; the newest 200 picks are kept.
+- `GET /sync-analyzer/runs/<id>/series.json`: chart data for one selected run.
+  The service reads `node_sync_results.json` from the stored ZIP, prepares
+  progress by elapsed time, heap and smoothed CPU by slot, timing by epoch and
+  era, and the era boundaries. The response includes the upload timestamp
+  from the run index. The service caches results per upload and supports
+  `ETag` revalidation. Older runs can use this endpoint if their ZIP already
+  contains a readable `node_sync_results.json`. The chart endpoint accepts
+  result members up to 32 MiB uncompressed; larger ZIPs can still be downloaded.
 - `GET /sync-analyzer/runs/<id>/zip`: the stored zip of a run, without login.
 
-The graphs are drawn by `sync_static_graphs.py` from `cardano-sync-tests`,
-the script behind the published sync reports, so this service needs a
-checkout of that repository with its dependencies installed, at a revision
-that writes `nodesync_progress.png` (its pull request 190 or later; an older
-script draws the other six graphs and the page shows the first as missing).
-Install it next to this service and name how to run the script in
-`$INSTANCE_PATH/config.py`:
-
-```python
-SYNC_GRAPHS_COMMAND = [
-    "/home/tcache/cardano-sync-tests/.venv/bin/python",
-    "/home/tcache/cardano-sync-tests/sync_tests/scripts/sync_static_graphs.py",
-]
-```
-
-Until it is set, the graph route answers 503 for a pick not yet drawn and
-the rest of the analyzer works. `SYNC_GRAPHS_FOLDER` (default
-`$INSTANCE_PATH/sync_graphs`) holds the rendered picks and is safe to empty
-at any time. `SYNC_GRAPHS_TIMEOUT` (default 300 seconds) bounds one run of
-the script. The render happens inside the request, so give gunicorn a worker
-timeout above it, for example `--timeout 330` in `start_service.sh`; with
-its default of 30 seconds a four-run pick is killed half way.
-
-Add this handler inside the `dashboard.example.org` block in
+The interactive charts need no graph script or Matplotlib installation on the
+server. Add this handler inside the `dashboard.example.org` block in
 [Publish the API and dashboard data](#publish-the-api-and-dashboard-data).
-It forwards graph and zip requests to the same Gunicorn service. Use the same
-allowed origin as for the JSON files and expose `Retry-After` so the page can
-retry when the renderer is busy:
+It forwards chart data and ZIP requests to Gunicorn and compresses the JSON.
+Use the same allowed origin as for the run index:
 
 ```caddyfile
 handle /sync-analyzer/* {
+    encode gzip
     header {
         Access-Control-Allow-Origin https://tests.cardano.intersectmbo.org
         Access-Control-Expose-Headers Retry-After
@@ -522,6 +500,45 @@ handle /sync-analyzer/* {
     reverse_proxy 127.0.0.1:8000
 }
 ```
+
+The series response has `schema`, `run_id`, and `uploaded`, followed by these
+fields. A missing measurement is omitted from its series, and a series may
+be empty:
+
+| Field | Values |
+| --- | --- |
+| `progress` | `[seconds since start, slot]` pairs |
+| `heap_by_slot` | `[slot, heap GiB]` pairs |
+| `cpu_by_slot` | `[first slot in band, mean CPU percent]` pairs |
+| `epoch_seconds` | `[epoch, sync seconds]` pairs |
+| `era_seconds` | Era name to sync seconds |
+| `era_start_slots` | Era name to first slot |
+
+### Legacy PNG endpoint
+
+Older analyzer pages use `GET /sync-analyzer/graphs/<ids>/<graph>.png`. Leave
+`SYNC_GRAPHS_COMMAND` configured during rollout if those pages still need to
+work. The endpoint accepts up to four sorted run IDs from one network and uses
+`sync_static_graphs.py` from `cardano-sync-tests` to draw the PNGs on the first
+request for a comparison. If you need this endpoint, configure a checkout with
+its plotting dependencies installed in `$INSTANCE_PATH/config.py`:
+
+```python
+SYNC_GRAPHS_COMMAND = [
+    "/home/tcache/cardano-sync-tests/.venv/bin/python",
+    "/home/tcache/cardano-sync-tests/sync_tests/scripts/sync_static_graphs.py",
+]
+```
+
+Until it is set, the PNG route answers 503 for a pick not yet drawn.
+`SYNC_GRAPHS_FOLDER` (default
+`$INSTANCE_PATH/sync_graphs`) holds the rendered picks and is safe to empty
+at any time. `SYNC_GRAPHS_TIMEOUT` (default 300 seconds) bounds one run of
+the script. The render happens inside the request, so give gunicorn a worker
+timeout above it, for example `--timeout 330` in `start_service.sh`; with
+its default of 30 seconds a four-run pick is killed half way.
+
+### Rebuild the run index
 
 Rebuild the run list by hand, for example after renaming zips from before
 migration 004, with `--refresh-facts` to read every zip again; a zip whose
