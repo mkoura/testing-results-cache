@@ -188,7 +188,8 @@ class TestTheRealMigrations:
         migrations_runner.apply(conn=conn)
 
         rows = conn.execute(
-            "SELECT id, environment, version, started, user_id, timestamp, facts FROM sync_results"
+            "SELECT id, environment, version, started, user_id, timestamp, facts, zip_revision "
+            "FROM sync_results"
         ).fetchall()
         assert rows == [
             (
@@ -198,6 +199,7 @@ class TestTheRealMigrations:
                 "2026-08-21 02:37:02.000000",
                 1,
                 "2026-08-21 02:37:02.000000",
+                None,
                 None,
             )
         ]

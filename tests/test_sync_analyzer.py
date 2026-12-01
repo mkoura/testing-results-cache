@@ -4,7 +4,9 @@ import http
 import io
 import json
 import pathlib as pl
+import threading
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from datetime import timedelta
 
@@ -96,6 +98,19 @@ def _run(app: flask.Flask, command: click.Command, *args: str) -> Result:
     """Invoke a click command inside the app context it expects."""
     with app.app_context():
         return CliRunner().invoke(command, list(args), obj=app)
+
+
+def _make_legacy_upload(app: flask.Flask, run_id: int) -> pl.Path:
+    """Put the run's ZIP at its pre-migration path."""
+    folder = pl.Path(app.config["SYNC_RESULTS_FOLDER"])
+    (revision,) = folder.glob(f"{run_id}.*.zip")
+    legacy = folder / f"{run_id}.zip"
+    revision.rename(legacy)
+    with app.app_context():
+        conn = flask_db.get_db()
+        conn.execute("UPDATE sync_results SET zip_revision = NULL WHERE id = ?", (run_id,))
+        conn.commit()
+    return legacy
 
 
 class TestFacts:
@@ -227,15 +242,18 @@ class TestIndex:
         written = json.loads((tmp_path / sync_analyzer.INDEX_FILE).read_text())
         assert [run["version"] for run in written["runs"]] == ["11.2.0"]
 
+    @pytest.mark.parametrize("legacy", [False, True])
     def test_the_command_can_read_the_facts_again(
         self,
         app: flask.Flask,
         client: flask.testing.FlaskClient,
         auth_headers: dict,
         tmp_path: pl.Path,
+        legacy: bool,
     ) -> None:
-        """A row carried over by the migration has no facts until this runs."""
         run_id = _upload(client, auth_headers, "11.2.0")
+        if legacy:
+            _make_legacy_upload(app, run_id)
         with app.app_context():
             conn = flask_db.get_db()
             conn.execute("UPDATE sync_results SET facts = NULL WHERE id = ?", (run_id,))
@@ -247,6 +265,44 @@ class TestIndex:
         written = json.loads((tmp_path / sync_analyzer.INDEX_FILE).read_text())
         assert written["runs"][0]["facts"]["node"] == "11.2.0"
 
+    def test_a_refresh_cannot_overwrite_facts_from_a_new_upload(
+        self,
+        app: flask.Flask,
+        client: flask.testing.FlaskClient,
+        auth_headers: dict,
+        tmp_path: pl.Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        run_id = _upload(client, auth_headers, "11.2.0")
+        (original,) = pl.Path(app.config["SYNC_RESULTS_FOLDER"]).glob("*.zip")
+        app.config["DASHBOARD_FOLDER"] = str(tmp_path)
+        read_facts = sync_analyzer.read_facts
+        new_seconds = 123
+        replacement = _zip({**RESULTS, "babbage_sync_duration_secs": new_seconds})
+
+        def reupload_after_read(path: pl.Path) -> dict | None:
+            facts = read_facts(path)
+            if path == original:
+                # The upload needs a separate Flask context and database connection.
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    uploaded = pool.submit(
+                        _upload, app.test_client(), auth_headers, "11.2.0", replacement
+                    )
+                    assert uploaded.result() == run_id
+            return facts
+
+        monkeypatch.setattr(sync_analyzer, "read_facts", reupload_after_read)
+        result = _run(app, sync_analyzer.build_sync_analyzer_command, "--refresh-facts")
+
+        assert result.exit_code == 0, result.output
+        assert f"Run {run_id}: zip changed during refresh" in result.output
+        index = json.loads((tmp_path / sync_analyzer.INDEX_FILE).read_text())
+        (run,) = index["runs"]
+        series = client.get(f"/sync-analyzer/runs/{run_id}/series.json").get_json()
+        assert run["uploaded"] == series["uploaded"]
+        assert run["facts"]["eras"]["babbage"]["seconds"] == new_seconds
+        assert series["era_seconds"]["babbage"] == new_seconds
+
     def test_the_command_keeps_the_facts_of_a_zip_it_cannot_read(
         self,
         app: flask.Flask,
@@ -256,7 +312,8 @@ class TestIndex:
     ) -> None:
         """A zip replaced by garbage on disk must not wipe the numbers already stored."""
         run_id = _upload(client, auth_headers, "11.2.0")
-        pl.Path(app.config["SYNC_RESULTS_FOLDER"], f"{run_id}.zip").write_bytes(b"garbage")
+        (path,) = pl.Path(app.config["SYNC_RESULTS_FOLDER"]).glob("*.zip")
+        path.write_bytes(b"garbage")
         app.config["DASHBOARD_FOLDER"] = str(tmp_path)
 
         result = _run(app, sync_analyzer.build_sync_analyzer_command, "--refresh-facts")
@@ -396,20 +453,86 @@ class TestSeries:
         assert response.status_code == status
         assert response.get_json()["message"]
 
-    def test_an_upload_in_progress_does_not_serve_a_mismatched_revision(
+    def test_a_legacy_backup_does_not_hide_the_committed_zip(
         self, app: flask.Flask, client: flask.testing.FlaskClient, auth_headers: dict
     ) -> None:
         run_id = _upload(client, auth_headers, "11.2.0")
         url = f"/sync-analyzer/runs/{run_id}/series.json"
-        first = client.get(url)
-        path = pl.Path(app.config["SYNC_RESULTS_FOLDER"]) / f"{run_id}.zip"
-        previous = path.with_suffix(".zip.prev")
-        path.replace(previous)
-        path.write_bytes(_zip({**RESULTS, "babbage_sync_duration_secs": 123}))
+        legacy = _make_legacy_upload(app, run_id)
+        backup = legacy.with_suffix(".zip.prev")
+        backup.write_bytes(_zip({**RESULTS, "babbage_sync_duration_secs": 123}))
 
-        response = client.get(url, headers={"If-None-Match": first.headers["ETag"]})
+        response = client.get(url)
 
-        assert response.status_code == http.HTTPStatus.SERVICE_UNAVAILABLE
-        assert response.headers["Retry-After"] == "1"
-        previous.replace(path)
-        assert client.get(url).get_json() == first.get_json()
+        assert response.status_code == http.HTTPStatus.OK
+        assert (
+            response.get_json()["era_seconds"]["babbage"] == RESULTS["babbage_sync_duration_secs"]
+        )
+        new_seconds = 456
+        replacement = _zip({**RESULTS, "babbage_sync_duration_secs": new_seconds})
+        _upload(client, auth_headers, "11.2.0", content=replacement)
+        assert client.get(url).get_json()["era_seconds"]["babbage"] == new_seconds
+        assert not legacy.exists()
+        assert backup.exists()
+
+    @pytest.mark.parametrize("old_zip_missing", [False, True])
+    def test_reupload_is_invisible_until_commit(
+        self,
+        app: flask.Flask,
+        client: flask.testing.FlaskClient,
+        auth_headers: dict,
+        monkeypatch: pytest.MonkeyPatch,
+        old_zip_missing: bool,
+    ) -> None:
+        run_id = _upload(client, auth_headers, "11.2.0")
+        url = f"/sync-analyzer/runs/{run_id}/series.json"
+        if old_zip_missing:
+            (path,) = pl.Path(app.config["SYNC_RESULTS_FOLDER"]).glob("*.zip")
+            path.unlink()
+
+        renamed = threading.Event()
+        release = threading.Event()
+        rename = pl.Path.rename
+
+        def pause_after_rename(path: pl.Path, target: pl.Path) -> pl.Path:
+            result = rename(path, target)
+            renamed.set()
+            assert release.wait(timeout=10), "Test did not release the upload"
+            return result
+
+        monkeypatch.setattr(pl.Path, "rename", pause_after_rename)
+        old_seconds = RESULTS["babbage_sync_duration_secs"]
+        new_seconds = 123
+        replacement = _zip({**RESULTS, "babbage_sync_duration_secs": new_seconds})
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            upload = pool.submit(_upload, app.test_client(), auth_headers, "11.2.0", replacement)
+            try:
+                assert renamed.wait(timeout=5)
+                response = client.get(url)
+                if old_zip_missing:
+                    assert response.status_code == http.HTTPStatus.NOT_FOUND
+                else:
+                    assert response.status_code == http.HTTPStatus.OK
+                    assert response.get_json()["era_seconds"]["babbage"] == old_seconds
+            finally:
+                release.set()
+            assert upload.result() == run_id
+
+        response = client.get(url)
+        assert response.status_code == http.HTTPStatus.OK
+        assert response.get_json()["era_seconds"]["babbage"] == new_seconds
+
+    def test_a_resumed_mainnet_run_omits_era_guides_without_a_known_offset(
+        self, client: flask.testing.FlaskClient, auth_headers: dict
+    ) -> None:
+        results = {
+            **RESULTS,
+            "babbage_start_epoch": 400,
+            "babbage_slots_in_era": 46_224_000,
+            "conway_start_epoch": 507,
+            "conway_slots_in_era": 432_000,
+        }
+        run_id = _upload(client, auth_headers, "11.2.0", content=_zip(results))
+        series = client.get(f"/sync-analyzer/runs/{run_id}/series.json").get_json()
+        assert series["era_start_slots"] == {}
+        assert series["era_seconds"]["conway"] == results["conway_sync_duration_secs"]

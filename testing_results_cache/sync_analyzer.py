@@ -51,10 +51,10 @@ SHORT_COMMIT = 8
 analyzer = flask.Blueprint("sync_analyzer", __name__)
 
 
-def results_file(run_id: int) -> pl.Path:
+def results_file(run_id: int, revision: str | None = None) -> pl.Path:
     """Return where the zip of a run is stored."""
     folder = pl.Path(flask.current_app.config["SYNC_RESULTS_FOLDER"])
-    return folder / f"{run_id}.zip"
+    return folder / (f"{run_id}.{revision}.zip" if revision else f"{run_id}.zip")
 
 
 def label(version: str) -> str:
@@ -180,7 +180,11 @@ def build_index(conn: sqlite3.Connection) -> dict:
     """
     runs = []
     for entry in sync_results_cache.list_sync_results(conn):
-        path = results_file(entry.id)
+        path = results_file(entry.id, entry.zip_revision)
+        try:
+            zip_bytes = path.stat().st_size
+        except FileNotFoundError:
+            zip_bytes = None
         runs.append(
             {
                 "id": entry.id,
@@ -189,7 +193,7 @@ def build_index(conn: sqlite3.Connection) -> dict:
                 "label": label(entry.version),
                 "started": entry.started.isoformat(),
                 "uploaded": entry.timestamp.isoformat(),
-                "zip_bytes": path.stat().st_size if path.is_file() else None,
+                "zip_bytes": zip_bytes,
                 "facts": entry.facts,
             }
         )
@@ -326,22 +330,14 @@ def get_run_series(run_id: int) -> flask.Response:
     entry = _read_entry(run_id)
     if entry is None:
         common.abort_json(404, f"No sync results found for run {run_id}")
-    path = results_file(run_id)
-    previous = path.with_suffix(".zip.prev")
+    path = results_file(run_id, entry.zip_revision)
     uploaded = entry.timestamp.isoformat()
     try:
-        if previous.exists():
-            _series_busy()
         identity = _zip_identity(path.stat())
         body, etag = _series_response_data(path, run_id, uploaded, identity)
-        # Uploads swap the zip before committing its revision to SQLite.
-        if previous.exists() or _zip_identity(path.stat()) != identity:
-            _series_busy()
-        current = _read_entry(run_id)
-        if current is None or current.timestamp != entry.timestamp:
-            _series_busy()
     except FileNotFoundError:
-        if previous.exists():
+        current = _read_entry(run_id)
+        if current is not None and current.zip_revision != entry.zip_revision:
             _series_busy()
         common.abort_json(404, f"No sync results found for run {run_id}")
     except (ValueError, RecursionError, zipfile.BadZipFile):
@@ -364,22 +360,18 @@ def send_zip(run_id: int) -> flask.Response:
     if entry is None:
         common.abort_json(404, "No sync results found for this run")
 
-    filepath = results_file(run_id)
-    if not filepath.is_file():
-        # DB says yes, disk says no - usually server-side data loss, not a
-        # client error, so log it loudly; the 404 alone would hide the
-        # distinction from the operator. There is one narrow, self-healing
-        # exception: an overwrite in upload_sync_results moves the old file
-        # to <name>.prev, then renames the new one into place - a request
-        # landing in that microsecond gap sees a real but transient miss,
-        # not data loss. Check for a matching .prev file before treating
-        # this log line as an incident.
-        flask.current_app.logger.error(
+    filepath = results_file(run_id, entry.zip_revision)
+    try:
+        response = flask.send_file(filepath, mimetype="application/zip")
+    except FileNotFoundError:
+        current = _read_entry(run_id)
+        if current is not None and current.zip_revision != entry.zip_revision:
+            _series_busy()
+        flask.current_app.logger.exception(
             f"Sync-results DB row exists for run {run_id} but file {filepath} is missing"
         )
         common.abort_json(404, "No sync results found for this run")
 
-    response = flask.send_file(filepath, mimetype="application/zip")
     response.headers["Content-Disposition"] = (
         f'attachment; filename="sync_results-{entry.environment}-{entry.version}.zip"'
     )
@@ -407,7 +399,7 @@ def build_sync_analyzer_command(refresh_facts: bool) -> None:
     conn = flask_db.get_db()
     if refresh_facts:
         for entry in sync_results_cache.list_sync_results(conn):
-            path = results_file(entry.id)
+            path = results_file(entry.id, entry.zip_revision)
             if not path.is_file():
                 click.echo(f"Run {entry.id} has no zip on disk; facts left as they are.")
                 continue
@@ -415,7 +407,8 @@ def build_sync_analyzer_command(refresh_facts: bool) -> None:
             if facts is None:
                 click.echo(f"Run {entry.id}: no readable facts in its zip; left as they are.")
                 continue
-            sync_results_cache.save_facts(conn, entry.id, facts)
+            if not sync_results_cache.save_facts(conn, entry, facts):
+                click.echo(f"Run {entry.id}: zip changed during refresh; facts left as they are.")
             conn.commit()
     rebuild_index(conn, pl.Path(configured))
     click.echo(f"Sync analyzer data written to {configured}.")

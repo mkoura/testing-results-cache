@@ -7,7 +7,7 @@ from datetime import UTC
 from datetime import datetime
 
 ERAS = ("byron", "shelley", "allegra", "mary", "alonzo", "babbage", "conway")
-# Keep these rules in step with cardano-sync-tests' sync_static_graphs.py.
+# Keep CPU smoothing in step with cardano-sync-tests' sync_static_graphs.py.
 CPU_BAND_SLOTS = 1_000_000
 CPU_BAND_MIN_SAMPLES = 20
 BYTES_PER_GIB = 1024**3
@@ -48,6 +48,10 @@ def _era_starts(doc: dict) -> dict[str, int]:
         slots = _whole(doc.get(f"{era}_slots_in_era"))
         if epoch is not None and slots is not None:
             described.append((era, epoch, slots))
+
+    # A resumed post-Byron run does not tell us how many slots earlier epochs had.
+    if described and described[0][0] != "byron" and described[0][1] != 0:
+        return {}
 
     starts: dict[str, int] = {}
     running = 0.0

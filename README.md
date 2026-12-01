@@ -297,19 +297,22 @@ being rejected as a duplicate; a second run of a version, or the same version
 on another network, is a second row. The upload stores the zip as it is. The
 [sync analyzer](#sync-analyzer) reads it afterwards.
 
-The zip is stored as `<id>.zip` under the sync-results folder, where `<id>` is
-the row id the upload answers with. Migration `004_sync_runs.sql` carries rows
-from before it over as mainnet runs started at their upload time; their zips
-are named `<version>.zip` and must be renamed to `<id>.zip` by hand, then
-`build-sync-analyzer --refresh-facts` reads them. Entries are never pruned
-automatically; remove old rows and files manually if disk space becomes a
-concern. A hard crash mid-upload can also leave stale `.upload-*.tmp` files
-under the sync-results folder; they are safe to delete. A hard crash can also
-leave an `<id>.zip.prev` file: this endpoint moves an existing zip aside to
-that name before replacing it, and only deletes it once the replacement is
-confirmed stored, so a crash at exactly that point can leave it behind. Check
-that `<id>.zip` itself is present and correct before deleting the `.prev`
-file - if `<id>.zip` is missing or corrupt, `.prev` is the last good copy.
+Stop the service and run `flask --app testing_results_cache.app:create_app
+migrate` before starting the updated version. Migration
+`005_sync_zip_revision.sql` lets new uploads use `<id>.<revision>.zip` in the
+sync-results folder.
+SQLite records the revision with the upload timestamp and facts, so readers
+only see the new file after the upload commits. Existing `<id>.zip` files
+remain readable in place. If you have files from before migration 004,
+rename `<version>.zip` to `<id>.zip` and run
+`build-sync-analyzer --refresh-facts`.
+
+The service removes the previous revision after a successful upload. An
+interrupted upload or failed cleanup can leave temporary or unreferenced
+files. With the service stopped, use the row's `id` and `zip_revision` to
+identify the committed file before removing anything. A null revision means
+the committed filename is `<id>.zip`. If that file is missing or corrupt
+and an older `<id>.zip.prev` exists, check the backup before discarding it.
 
 Upload the results zip of a run:
 
@@ -514,11 +517,15 @@ be empty:
 | `era_seconds` | Era name to sync seconds |
 | `era_start_slots` | Era name to first slot |
 
+Era boundaries are omitted when a resumed run does not provide enough
+history to place them on the absolute slot axis.
+
 ### Rebuild the run index
 
 Rebuild the run list by hand, for example after renaming zips from before
-migration 004, with `--refresh-facts` to read every zip again; a zip whose
-facts cannot be read is reported and its facts are left as they were:
+migration 004, with `--refresh-facts` to read every zip again. If a ZIP
+cannot be read or is replaced during the refresh, the command reports that
+run and leaves its stored facts alone:
 
 ```sh
 flask --app testing_results_cache.app:create_app build-sync-analyzer --refresh-facts
