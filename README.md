@@ -517,8 +517,9 @@ be empty:
 | `era_seconds` | Era name to sync seconds |
 | `era_start_slots` | Era name to first slot |
 
-Era boundaries are omitted when a resumed run does not provide enough
-history to place them on the absolute slot axis.
+For Preview, era markers use the network's fixed 86,400-slot epochs from
+epoch zero. On other networks, era markers are omitted when a resumed run
+does not provide enough history to place them on the absolute slot axis.
 
 ### Rebuild the run index
 
