@@ -157,8 +157,7 @@ cardano-tests-api-2-70-224-86.nip.io {
 }
 
 dashboard.example.org {
-    @dashboard_data path /dashboard.json /sync_analyzer.json
-    handle @dashboard_data {
+    handle /dashboard.json {
         root * /srv/tcache-dashboard
         encode gzip
         header {
@@ -186,8 +185,8 @@ append endpoints such as `/results/...` or `/stats` to this base URL.
 
 Set the GitHub Pages dashboard's `dashboard-data` meta tag to the public
 `dashboard.json` URL, for example `https://dashboard.example.org/dashboard.json`.
-See [Sync analyzer](#sync-analyzer) to add public chart data and downloads through
-the same service.
+See [Sync analyzer](#sync-analyzer) to publish analyzer data on a separate
+hostname through the same service.
 
 ## Run the service for local development
 
@@ -485,24 +484,70 @@ public inputs:
   result members up to 32 MiB uncompressed; larger ZIPs can still be downloaded.
 - `GET /sync-analyzer/runs/<id>/zip`: the stored zip of a run, without login.
 
-The interactive charts need no graph script or Matplotlib installation on the
-server. Add this handler inside the `dashboard.example.org` block in
-[Publish the API and dashboard data](#publish-the-api-and-dashboard-data).
-It forwards chart data and ZIP requests to Gunicorn and compresses the JSON.
-Use the same allowed origin as for the run index:
+### Publish the analyzer backend
+
+Keep the analyzer page on the docs site. Add a separate site block to
+`/etc/caddy/Caddyfile` for its run index, chart data, and ZIP downloads.
+This example uses `analyzer-3-74-115-22.nip.io`. Substitute your analyzer
+hostname, `DASHBOARD_FOLDER`, and docs origin if they differ.
 
 ```caddyfile
-handle /sync-analyzer/* {
+analyzer-3-74-115-22.nip.io {
     encode gzip
+
     header {
         Access-Control-Allow-Origin https://tests.cardano.intersectmbo.org
         Access-Control-Expose-Headers Retry-After
         X-Content-Type-Options nosniff
         Referrer-Policy no-referrer
     }
-    reverse_proxy 127.0.0.1:8000
+
+    handle /sync_analyzer.json {
+        root * /srv/tcache-dashboard
+        file_server
+    }
+
+    handle /sync-analyzer/runs/* {
+        reverse_proxy 127.0.0.1:8000
+    }
+
+    handle {
+        respond 404
+    }
 }
 ```
+
+Use `handle` for `/sync-analyzer/runs/*` so Caddy forwards the full path to
+Gunicorn. Caddy reads `sync_analyzer.json` from the same directory as before.
+If the file does not exist yet, see [Rebuild the run index](#rebuild-the-run-index)
+before publishing the page.
+
+Validate and reload Caddy as in
+[Publish the API and dashboard data](#publish-the-api-and-dashboard-data),
+then check the index from the docs origin:
+
+```sh
+curl -fsSI -H 'Origin: https://tests.cardano.intersectmbo.org' \
+  https://analyzer-3-74-115-22.nip.io/sync_analyzer.json
+```
+
+Expect HTTP `200` and `Access-Control-Allow-Origin` set to the docs origin.
+The backend hostname returns `404` at `/` because it serves data only.
+
+In the docs repository, set the `sync-analyzer-data` meta tag in
+`src_docs/source/extra/sync-analyzer/index.html` before publishing:
+
+```html
+<meta name="sync-analyzer-data" content="https://analyzer-3-74-115-22.nip.io/sync_analyzer.json">
+```
+
+The page derives the chart and ZIP URLs from this address. If the published
+page still uses the dashboard hostname, keep the index and run routes
+available there until the page switches. Then remove `/sync_analyzer.json`
+and any analyzer run handler from the dashboard site block. Leave the JSON
+file in `DASHBOARD_FOLDER` for the analyzer hostname to serve.
+
+### Chart data format
 
 The series response has `schema`, `run_id`, and `uploaded`, followed by these
 fields. A missing measurement is omitted from its series, and a series may
@@ -523,10 +568,17 @@ does not provide enough history to place them on the absolute slot axis.
 
 ### Rebuild the run index
 
-Rebuild the run list by hand, for example after renaming zips from before
-migration 004, with `--refresh-facts` to read every zip again. If a ZIP
-cannot be read or is replaced during the refresh, the command reports that
-run and leaves its stored facts alone:
+From the backend checkout, set `INSTANCE_PATH` to the same directory the
+service uses and build the run index from the database:
+
+```sh
+flask --app testing_results_cache.app:create_app build-sync-analyzer
+```
+
+Use `--refresh-facts` to read every ZIP again, for example after renaming
+ZIPs from before migration 004. If a ZIP cannot be read or is replaced
+during the refresh, the command reports that run and leaves its stored
+facts alone:
 
 ```sh
 flask --app testing_results_cache.app:create_app build-sync-analyzer --refresh-facts
