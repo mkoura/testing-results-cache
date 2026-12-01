@@ -135,12 +135,13 @@ class SyncResultsEntry(NamedTuple):
     are read back.
 
     Attributes:
-        id: The row id, which names the zip on disk.
+        id: The row id, which identifies the run.
         environment: The network the node synced, such as `mainnet`.
         version: The cardano-node version or commit under test.
         started: When the sync started, as the uploader reported it.
         timestamp: When the zip was uploaded.
         facts: The numbers the sync analyzer shows, or None.
+        zip_revision: The file's revision suffix, or None for a legacy ZIP.
     """
 
     id: int
@@ -149,6 +150,7 @@ class SyncResultsEntry(NamedTuple):
     started: datetime
     timestamp: datetime
     facts: Optional[dict] = None
+    zip_revision: str | None = None
 
 
 class TestrunStatsEntry(NamedTuple):

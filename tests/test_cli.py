@@ -26,7 +26,7 @@ from testing_results_cache import retention
 
 DAYS_KEPT = 30
 # The four migrations this repo ships.
-SHIPPED_MIGRATIONS = 4
+SHIPPED_MIGRATIONS = 5
 
 
 def _run(app: flask.Flask, command: click.Command, *args: str) -> Result:

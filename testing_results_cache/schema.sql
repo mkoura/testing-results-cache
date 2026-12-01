@@ -60,6 +60,8 @@ CREATE TABLE sync_results (
     -- The numbers the sync analyzer shows, read from the zip at upload.
     -- NULL when the zip holds no readable node results file.
     facts TEXT,
+    -- NULL for older uploads whose ZIP is stored as <id>.zip.
+    zip_revision TEXT,
     UNIQUE (environment, version, started)
 );
 

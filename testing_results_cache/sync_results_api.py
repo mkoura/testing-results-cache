@@ -32,13 +32,13 @@ from testing_results_cache import flask_db
 from testing_results_cache import sync_analyzer
 from testing_results_cache import sync_results_cache
 
-# A real sync-results bundle (JSON metrics plus a handful of PNGs) is a few
+# A real sync-results bundle (JSON metrics and run markers) is a few
 # MB uncompressed at most. This is a generous ceiling on top of that, not a
 # tight one - it exists only to bound the cost of `_valid_zip` decompressing
 # a crafted archive that stays under MAX_CONTENT_LENGTH on disk but expands
 # to gigabytes (a "zip bomb").
 MAX_UNCOMPRESSED_BYTES = 200 * 1000 * 1000
-# A real bundle has a handful of members (the JSON plus a few PNGs). This
+# A real bundle has only a handful of members. This
 # bounds a different zip-bomb shape than the byte cap above: many small or
 # empty members, each cheap on its own but costly in aggregate for testzip()
 # to iterate (180,000 empty members measured at ~1.5s of CPU).
@@ -118,14 +118,6 @@ def _environment() -> str:
     return environment
 
 
-def _check_version(version: str) -> None:
-    """Refuse a version the service cannot store or draw."""
-    common.reject_invalid_segments(version)
-    if version.startswith("-"):
-        # The version becomes a legend label on the graph script's command line.
-        common.abort_json(400, "Invalid version: it cannot start with '-'")
-
-
 def _rollback(conn: sqlite3.Connection, version: str) -> None:
     try:
         conn.rollback()
@@ -150,65 +142,14 @@ def _abort_read_failure(context: str) -> NoReturn:
     common.abort_json(500, "Failed to read sync results")
 
 
-def _finalize_upload_disk_state(
-    version: str,
-    filepath: Path,
-    prev_filepath: Path,
-    committed: bool,
-    entered_disk_phase: bool,
-    had_previous_file: bool,
-    previous_backed_up: bool,
-) -> None:
-    """Reconcile disk state with whether the DB commit actually landed.
-
-    The rename can land before the commit that's meant to confirm it fails
-    (a concurrent reader's transaction can block just the commit, not the
-    earlier insert or the rename - see the module docstring). Left alone,
-    that would mean the previous good zip is gone even though the upload
-    that replaced it was never actually recorded.
-
-    `entered_disk_phase` gates all of this: a failure before this point
-    (bad content, a lock blocking the insert itself) never touched
-    `filepath` at all, so `had_previous_file`/`previous_backed_up` are just
-    unset defaults, not real information - acting on them here would delete
-    a good file that was never actually touched.
-    """
-    if not entered_disk_phase:
-        return
-    if committed:
-        if previous_backed_up:
-            try:
-                prev_filepath.unlink(missing_ok=True)
-            except OSError:
-                flask.current_app.logger.warning(
-                    f"Could not remove backup zip for {version} after a successful upload",
-                    exc_info=True,
-                )
-        return
-    if previous_backed_up:
+def _discard(path: Path | None) -> None:
+    if path is not None:
         try:
-            prev_filepath.replace(filepath)
+            path.unlink(missing_ok=True)
         except OSError:
             flask.current_app.logger.warning(
-                f"Could not restore previous sync-results zip for {version} after a "
-                "failed upload - it may now be missing its zip",
-                exc_info=True,
+                f"Could not remove unused ZIP file {path}", exc_info=True
             )
-    elif not had_previous_file:
-        # Brand-new version: if the rename landed before the commit failed,
-        # there is now a file with no matching row. Remove it - if the
-        # rename never landed, this is a harmless no-op.
-        try:
-            filepath.unlink(missing_ok=True)
-        except OSError:
-            flask.current_app.logger.warning(
-                f"Could not remove orphaned sync-results zip for {version} after a failed upload",
-                exc_info=True,
-            )
-    # else: had_previous_file is True but previous_backed_up is False, meaning
-    # the backup itself failed (replace() raised) before ever reaching the
-    # rename. filepath still holds the original good file untouched - a
-    # rename/replace is atomic, so there is no partial state to clean up.
 
 
 def _fsync_path(path: Path) -> None:
@@ -239,7 +180,7 @@ def upload_sync_results(version: str) -> dict:
 
     The run is `version` plus the `environment` and `started` form fields.
     """
-    _check_version(version)
+    common.reject_invalid_segments(version)
 
     if "syncresults" not in flask.request.files:
         common.abort_json(400, "No file part")
@@ -270,37 +211,15 @@ def upload_sync_results(version: str) -> dict:
         flask.current_app.logger.exception(f"Sync-results storage unavailable for {version}")
         common.abort_json(500, "Failed to store sync results")
     tmp_filepath = Path(tmp_name)
-    # Set once the row exists: the row id names the file.
-    filepath = tmp_filepath
-    prev_filepath = tmp_filepath
-
-    # There is no reject-as-duplicate fallback here like /history has - a
-    # bad upload would overwrite and destroy the last good one for this
-    # version, with no way back. So the content is validated (non-empty,
-    # actually a zip, readable end to end) before either the DB row or the
-    # real file is ever touched, and the write is fsynced before the
-    # rename.
-    #
-    # The rename can still land before the commit that's meant to confirm
-    # it fails (a concurrent reader's transaction blocks only the commit,
-    # not the earlier insert or the rename - see TestLockContention's two
-    # reader-lock tests, distinct from its original writer-lock test which
-    # blocks the insert instead and never reaches this path). Losing the
-    # previous good zip to an upload that was never actually recorded
-    # would defeat the entire point of validating first, so any existing
-    # file is moved aside before the rename and only discarded once the
-    # commit actually lands - `_finalize_upload_disk_state` puts it back
-    # otherwise.
+    filepath = None
+    previous_path = None
     committed = False
-    entered_disk_phase = False
-    had_previous_file = False
-    previous_backed_up = False
     try:
         file.save(str(tmp_filepath))
         _fsync_path(tmp_filepath)
         _reject_invalid_zip_content(version, tmp_filepath)
 
-        run_id = sync_results_cache.save_sync_results_entry(
+        run_id, revision, previous = sync_results_cache.save_sync_results_entry(
             conn=conn,
             environment=environment,
             version=version,
@@ -308,17 +227,12 @@ def upload_sync_results(version: str) -> dict:
             user_id=user_id,
             facts=sync_analyzer.facts_for_upload(tmp_filepath),
         )
-        filepath = sync_analyzer.results_file(run_id)
-        prev_filepath = filepath.with_name(filepath.name + ".prev")
-
-        # From here on, filepath itself may be mutated - `entered_disk_phase`
-        # marks that, so a failure after this point can be undone.
-        entered_disk_phase = True
-        had_previous_file = filepath.exists()
-        if had_previous_file:
-            filepath.replace(prev_filepath)
-            previous_backed_up = True
+        filepath = sync_analyzer.results_file(run_id, revision)
+        if previous is not None:
+            previous_path = sync_analyzer.results_file(run_id, previous.zip_revision)
+        # Until commit, readers still look up the old filename.
         tmp_filepath.rename(filepath)
+        _fsync_path(folder)
 
         conn.commit()
         committed = True
@@ -351,26 +265,8 @@ def upload_sync_results(version: str) -> dict:
         _rollback(conn, version)
         _abort_storage_failure(version)
     finally:
-        _finalize_upload_disk_state(
-            version,
-            filepath,
-            prev_filepath,
-            committed,
-            entered_disk_phase,
-            had_previous_file,
-            previous_backed_up,
-        )
-
-        # Janitorial only - never mask the primary outcome with an unlink
-        # error. But log it: a successful rename already moved the file
-        # away, so any OSError here on a validation-rejected upload is real
-        # storage trouble, not the expected case.
-        try:
-            tmp_filepath.unlink(missing_ok=True)
-        except OSError:
-            flask.current_app.logger.warning(
-                f"Could not remove temp upload file {tmp_filepath} for {version}", exc_info=True
-            )
+        _discard(previous_path if committed else filepath)
+        _discard(tmp_filepath)
 
     sync_analyzer.after_upload(conn)
 

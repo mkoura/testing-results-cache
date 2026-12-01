@@ -224,7 +224,8 @@ class TestUploadAndDownload:
     ) -> None:
         """DB row exists but the file was deleted from disk."""
         _upload(client, auth_headers, "11.1.0")
-        Path(app.config["SYNC_RESULTS_FOLDER"], "1.zip").unlink()
+        (path,) = Path(app.config["SYNC_RESULTS_FOLDER"]).glob("*.zip")
+        path.unlink()
 
         resp = _download(client, auth_headers, "11.1.0")
         assert resp.status_code == http.HTTPStatus.NOT_FOUND
@@ -511,14 +512,6 @@ class TestRunKey:
         assert resp.status_code == http.HTTPStatus.BAD_REQUEST
         assert resp.get_json()["message"] == "Invalid 'started': the time is out of range"
 
-    def test_rejects_a_version_that_looks_like_an_option(
-        self, client: flask.testing.FlaskClient, auth_headers: dict
-    ) -> None:
-        """The version is a legend label on the graph script's command line."""
-        resp = _upload(client, auth_headers, "-x")
-        assert resp.status_code == http.HTTPStatus.BAD_REQUEST
-        assert resp.get_json()["message"] == "Invalid version: it cannot start with '-'"
-
     def test_rejects_a_missing_environment(
         self, client: flask.testing.FlaskClient, auth_headers: dict
     ) -> None:
@@ -752,9 +745,9 @@ class TestLockContention:
         with _download(client, auth_headers, "11.1.0") as zip_resp:
             assert zip_resp.data == SAMPLE_ZIP
 
-        # No backup file left lying around either.
-        leftover = list(Path(app.config["SYNC_RESULTS_FOLDER"]).glob("*.prev"))
-        assert leftover == []
+        # The uncommitted revision is cleaned up.
+        (path,) = Path(app.config["SYNC_RESULTS_FOLDER"]).glob("*.zip")
+        assert path.read_bytes() == SAMPLE_ZIP
 
     def test_commit_failure_on_a_brand_new_version_leaves_no_orphan(
         self, app: flask.Flask, client: flask.testing.FlaskClient, auth_headers: dict

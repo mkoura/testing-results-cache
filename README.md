@@ -186,7 +186,7 @@ append endpoints such as `/results/...` or `/stats` to this base URL.
 
 Set the GitHub Pages dashboard's `dashboard-data` meta tag to the public
 `dashboard.json` URL, for example `https://dashboard.example.org/dashboard.json`.
-See [Sync analyzer](#sync-analyzer) to add public graphs and downloads through
+See [Sync analyzer](#sync-analyzer) to add public chart data and downloads through
 the same service.
 
 ## Run the service for local development
@@ -297,19 +297,22 @@ being rejected as a duplicate; a second run of a version, or the same version
 on another network, is a second row. The upload stores the zip as it is. The
 [sync analyzer](#sync-analyzer) reads it afterwards.
 
-The zip is stored as `<id>.zip` under the sync-results folder, where `<id>` is
-the row id the upload answers with. Migration `004_sync_runs.sql` carries rows
-from before it over as mainnet runs started at their upload time; their zips
-are named `<version>.zip` and must be renamed to `<id>.zip` by hand, then
-`build-sync-analyzer --refresh-facts` reads them. Entries are never pruned
-automatically; remove old rows and files manually if disk space becomes a
-concern. A hard crash mid-upload can also leave stale `.upload-*.tmp` files
-under the sync-results folder; they are safe to delete. A hard crash can also
-leave an `<id>.zip.prev` file: this endpoint moves an existing zip aside to
-that name before replacing it, and only deletes it once the replacement is
-confirmed stored, so a crash at exactly that point can leave it behind. Check
-that `<id>.zip` itself is present and correct before deleting the `.prev`
-file - if `<id>.zip` is missing or corrupt, `.prev` is the last good copy.
+Stop the service and run `flask --app testing_results_cache.app:create_app
+migrate` before starting the updated version. Migration
+`005_sync_zip_revision.sql` lets new uploads use `<id>.<revision>.zip` in the
+sync-results folder.
+SQLite records the revision with the upload timestamp and facts, so readers
+only see the new file after the upload commits. Existing `<id>.zip` files
+remain readable in place. If you have files from before migration 004,
+rename `<version>.zip` to `<id>.zip` and run
+`build-sync-analyzer --refresh-facts`.
+
+The service removes the previous revision after a successful upload. An
+interrupted upload or failed cleanup can leave temporary or unreferenced
+files. With the service stopped, use the row's `id` and `zip_revision` to
+identify the committed file before removing anything. A null revision means
+the committed filename is `<id>.zip`. If that file is missing or corrupt
+and an older `<id>.zip.prev` exists, check the backup before discarding it.
 
 Upload the results zip of a run:
 
@@ -466,53 +469,31 @@ A public page lets a visitor pick one to four stored sync runs, see their
 graphs on one set of axes with a table of numbers, and download each run's
 zip. Like the dashboard, the page lives in the `cardano-node-tests` repository
 (`src_docs/source/extra/sync-analyzer/`) and this service publishes only its
-data. Three things are public:
+data. The browser draws the interactive charts with Plotly.js. It uses these
+public inputs:
 
 - `sync_analyzer.json` in `DASHBOARD_FOLDER`: every stored run with the
   numbers read from its `node_sync_results.json`. Rewritten after each
   sync-results upload, like `dashboard.json`.
-- `GET /sync-analyzer/graphs/<ids>/<graph>.png`: a graph of the runs named by
-  `<ids>`, their row ids in ascending order joined by `-`, at most four, all
-  on one network. `<graph>` is one of the seven node graph names
-  `sync_static_graphs.py` writes, such as `nodesync_progress`. The first
-  request for a pick runs the script and keeps its output under
-  `SYNC_GRAPHS_FOLDER`; the service draws one pick at a time and answers 503
-  with `Retry-After` while another pick is being drawn. A rendered pick is
-  named by its runs and the time of their newest upload, so a new upload
-  leads to a fresh render; the newest 200 picks are kept.
+- `GET /sync-analyzer/runs/<id>/series.json`: chart data for one selected run.
+  The service reads `node_sync_results.json` from the stored ZIP, prepares
+  progress by elapsed time, heap and smoothed CPU by slot, timing by epoch and
+  era, and the era boundaries. The response includes the upload timestamp
+  from the run index. The service caches results per upload and supports
+  `ETag` revalidation. Older runs can use this endpoint if their ZIP already
+  contains a readable `node_sync_results.json`. The chart endpoint accepts
+  result members up to 32 MiB uncompressed; larger ZIPs can still be downloaded.
 - `GET /sync-analyzer/runs/<id>/zip`: the stored zip of a run, without login.
 
-The graphs are drawn by `sync_static_graphs.py` from `cardano-sync-tests`,
-the script behind the published sync reports, so this service needs a
-checkout of that repository with its dependencies installed, at a revision
-that writes `nodesync_progress.png` (its pull request 190 or later; an older
-script draws the other six graphs and the page shows the first as missing).
-Install it next to this service and name how to run the script in
-`$INSTANCE_PATH/config.py`:
-
-```python
-SYNC_GRAPHS_COMMAND = [
-    "/home/tcache/cardano-sync-tests/.venv/bin/python",
-    "/home/tcache/cardano-sync-tests/sync_tests/scripts/sync_static_graphs.py",
-]
-```
-
-Until it is set, the graph route answers 503 for a pick not yet drawn and
-the rest of the analyzer works. `SYNC_GRAPHS_FOLDER` (default
-`$INSTANCE_PATH/sync_graphs`) holds the rendered picks and is safe to empty
-at any time. `SYNC_GRAPHS_TIMEOUT` (default 300 seconds) bounds one run of
-the script. The render happens inside the request, so give gunicorn a worker
-timeout above it, for example `--timeout 330` in `start_service.sh`; with
-its default of 30 seconds a four-run pick is killed half way.
-
-Add this handler inside the `dashboard.example.org` block in
+The interactive charts need no graph script or Matplotlib installation on the
+server. Add this handler inside the `dashboard.example.org` block in
 [Publish the API and dashboard data](#publish-the-api-and-dashboard-data).
-It forwards graph and zip requests to the same Gunicorn service. Use the same
-allowed origin as for the JSON files and expose `Retry-After` so the page can
-retry when the renderer is busy:
+It forwards chart data and ZIP requests to Gunicorn and compresses the JSON.
+Use the same allowed origin as for the run index:
 
 ```caddyfile
 handle /sync-analyzer/* {
+    encode gzip
     header {
         Access-Control-Allow-Origin https://tests.cardano.intersectmbo.org
         Access-Control-Expose-Headers Retry-After
@@ -523,9 +504,28 @@ handle /sync-analyzer/* {
 }
 ```
 
+The series response has `schema`, `run_id`, and `uploaded`, followed by these
+fields. A missing measurement is omitted from its series, and a series may
+be empty:
+
+| Field | Values |
+| --- | --- |
+| `progress` | `[seconds since start, slot]` pairs |
+| `heap_by_slot` | `[slot, heap GiB]` pairs |
+| `cpu_by_slot` | `[first slot in band, mean CPU percent]` pairs |
+| `epoch_seconds` | `[epoch, sync seconds]` pairs |
+| `era_seconds` | Era name to sync seconds |
+| `era_start_slots` | Era name to first slot |
+
+Era boundaries are omitted when a resumed run does not provide enough
+history to place them on the absolute slot axis.
+
+### Rebuild the run index
+
 Rebuild the run list by hand, for example after renaming zips from before
-migration 004, with `--refresh-facts` to read every zip again; a zip whose
-facts cannot be read is reported and its facts are left as they were:
+migration 004, with `--refresh-facts` to read every zip again. If a ZIP
+cannot be read or is replaced during the refresh, the command reports that
+run and leaves its stored facts alone:
 
 ```sh
 flask --app testing_results_cache.app:create_app build-sync-analyzer --refresh-facts
