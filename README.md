@@ -412,11 +412,10 @@ the organisation whose public repositories are searched),
 and labels of issues filed by us for problems with no upstream issue) and
 `IMPACT_FILE` (where the fetched issues are stored, in the instance folder).
 
-Fetch the issues found by our testing from GitHub and rebuild the data. Nothing
-runs this for you: put it in a daily cron job or systemd timer. Only public
-repositories are searched. A read-only GitHub token raises the search rate
-limit. Set it in the `IMPACT_GITHUB_TOKEN` environment variable rather than in
-`config.py`:
+Fetch the issues found by our testing from GitHub and rebuild the data. Only
+public repositories are searched. A read-only GitHub token raises the search
+rate limit. For a manual run, set it in the `IMPACT_GITHUB_TOKEN` environment
+variable rather than in `config.py`:
 
 ```sh
 IMPACT_GITHUB_TOKEN=<token> flask --app testing_results_cache.app:create_app update-impact
@@ -424,6 +423,17 @@ IMPACT_GITHUB_TOKEN=<token> flask --app testing_results_cache.app:create_app upd
 
 If GitHub cannot be reached, the command exits non-zero and the stored issues
 stay as they were.
+
+To update daily at 03:00, add the entry from [examples/crontab](examples/crontab)
+with `crontab -e` as `tcache` after running `make install`. Adjust the command
+path if the checkout is outside `$HOME/testing-results-cache`.
+
+The script defaults to `$HOME/instance`. For a custom deployment, prefix the
+cron command with `INSTANCE_PATH=/absolute/path/to/instance`, using the same
+directory as the service. To supply an optional token, save it on its own
+line in `$INSTANCE_PATH/impact-github-token` with file permissions `0600`.
+The script uses the checkout's `.venv` and writes output to
+`$INSTANCE_PATH/cron_job.log`, keeping one rotated copy.
 
 The stats come from `cardano-node-tests`, which uploads them at the end of each
 test run when its `ENABLE_TCACHE_STATS` repository variable is set.
