@@ -504,6 +504,49 @@ class TestBuild:
 class TestWrite:
     """Tests for writing and replacing the dashboard file."""
 
+    @pytest.mark.parametrize(
+        ("stored_version", "published_version"),
+        [
+            ("cardano-db-sync 13.9.0.0 - linux-x86_64 - ghc-9.6", "13.9.0.0"),
+            (
+                "cardano-db-sync 13.9.0.0-rc.1+build.12345 - linux-x86_64 - ghc-9.6",
+                "13.9.0.0-rc.1+build.12345",
+            ),
+            ("13.9.0.0-rc.1", "13.9.0.0-rc.1"),
+            (None, None),
+        ],
+    )
+    def test_rebuild_publishes_short_db_sync_versions(
+        self,
+        app: flask.Flask,
+        client: flask.testing.FlaskClient,
+        auth_headers: dict,
+        tmp_path: pl.Path,
+        stored_version: tp.Optional[str],
+        published_version: tp.Optional[str],
+    ) -> None:
+        """Shorten the version from a previously stored run without changing its payload."""
+        _upload(
+            client,
+            auth_headers,
+            _sync_doc(
+                testrun_name="sync-dbsync-preview",
+                timestamp=_ago(7),
+                versions={"cardano_node": "11.2.3", "cardano_db_sync": stored_version},
+            ),
+        )
+        with app.app_context():
+            conn = flask_db.get_db()
+            (payload,) = conn.execute("SELECT payload FROM testrun_stats").fetchone()
+            assert json.loads(payload)["versions"]["cardano_db_sync"] == stored_version
+            dashboard.rebuild(conn, tmp_path)
+            (payload_after_rebuild,) = conn.execute("SELECT payload FROM testrun_stats").fetchone()
+            assert payload_after_rebuild == payload
+
+        written = json.loads((tmp_path / dashboard.DATA_FILE).read_text())
+        (latest,) = written["latest"]
+        assert (latest["node"], latest["db_sync"]) == ("11.2.3", published_version)
+
     def test_rebuild_writes_the_file(
         self, app: flask.Flask, seeded: dict, tmp_path: pl.Path
     ) -> None:

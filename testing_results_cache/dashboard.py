@@ -80,21 +80,24 @@ def _payload(raw: str) -> dict:
     return doc if isinstance(doc, dict) else {}
 
 
-def _version(doc: dict, name: str = "cardano_node") -> tp.Optional[str]:
+def _version(doc: dict, name: str = "cardano_node", *, banner_prefix: str = "") -> tp.Optional[str]:
     """Read a software version from an upload document.
 
     Args:
         doc: The parsed upload document.
         name: The key under `versions`, cardano-node by default.
+        banner_prefix: If set, strip this prefix and build details from matching banners.
 
     Returns:
         The version, or None when it is missing or not a short string.
     """
     versions = doc.get("versions")
     value = versions.get(name) if isinstance(versions, dict) else None
-    if isinstance(value, str) and 0 < len(value) <= MAX_VERSION_LENGTH:
-        return value
-    return None
+    if not isinstance(value, str):
+        return None
+    if banner_prefix and value.startswith(banner_prefix):
+        value = value.removeprefix(banner_prefix).partition(" - ")[0].strip()
+    return value if 0 < len(value) <= MAX_VERSION_LENGTH else None
 
 
 def _is_release(doc: dict) -> bool:
@@ -256,7 +259,9 @@ def _window_runs(conn: sqlite3.Connection, since: datetime) -> tp.List[dict]:
         run["seconds"] += duration
         # Rows come oldest first, so the last step's values win.
         run["node"] = _version(doc) or run["node"]
-        run["db_sync"] = _version(doc, "cardano_db_sync") or run["db_sync"]
+        run["db_sync"] = (
+            _version(doc, "cardano_db_sync", banner_prefix="cardano-db-sync ") or run["db_sync"]
+        )
         invocations, submits = _cli(doc)
         run["invocations"] += invocations
         run["submits"] += submits
